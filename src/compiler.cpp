@@ -33,8 +33,11 @@ int compile_script_to_binary(const std::string &script_path,
     out << "#include \"oxygen.h\"\n"
         << "#include \"interpreter.hpp\"\n\n"
         << "static const char *EMBEDDED_OXYGEN_SCRIPT = " << escape_cpp_raw_string(script_content) << ";\n\n"
-        << "int main(void) {\n"
+        << "int main(int argc, char **argv) {\n"
         << "    oxygen::Interpreter interp;\n"
+        << "    std::vector<std::string> args;\n"
+        << "    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);\n"
+        << "    interp.set_script_args(args);\n"
         << "    return interp.execute_script(EMBEDDED_OXYGEN_SCRIPT);\n"
         << "}\n";
     out.close();
