@@ -1,0 +1,1419 @@
+note: Homebrew Installer converted from official install.sh to Oxygen (.o2)
+use module system
+use module io
+use module filesystem
+use module process
+
+note: ============================================================================
+note: Formatting, Logging, and Core Utility Tasks
+note: ============================================================================
+
+define task TtyEscape with parameter code
+  if standard output is a terminal then
+    return "\033[" plus code plus "m"
+  else
+    return ""
+  end if
+end task
+
+define task TtyMakeBold with parameter code
+  return result of task TtyEscape with ("1;" plus code)
+end task
+
+set text tty_underline to result of task TtyEscape with "4;39"
+set text tty_blue to result of task TtyMakeBold with "34"
+set text tty_red to result of task TtyMakeBold with "31"
+set text tty_bold to result of task TtyMakeBold with "39"
+set text tty_reset to result of task TtyEscape with "0"
+
+set boolean sudo_cleanup_registered to false
+
+define task CleanupOnExit
+  if sudo_cleanup_registered is equal to true then
+    run system command "/usr/bin/sudo -k" quietly
+  end if
+end task
+
+define task Chomp with parameter text_val
+  return remove suffix "\n" from (remove suffix "\r" from text_val)
+end task
+
+define task ShellQuote with parameter raw_arg
+  set local escaped to replace "'" with "'\"'\"'" in raw_arg
+  return "'" plus escaped plus "'"
+end task
+
+define task ShellJoin with parameter args_list
+  set local out to ""
+  set local idx to 0
+  for each item_val in args_list do
+    set local quoted to replace " " with "\\ " in item_val
+    if idx is equal to 0 then
+      set local out to quoted
+    else
+      set local out to out plus " " plus quoted
+    end if
+    add 1 to idx
+  end for
+  return out
+end task
+
+define task BuildShellCommand with parameter args_list
+  set local cmd to ""
+  set local idx to 0
+  for each item_val in args_list do
+    set local q to result of task ShellQuote with item_val
+    if idx is equal to 0 then
+      set local cmd to q
+    else
+      set local cmd to cmd plus " " plus q
+    end if
+    add 1 to idx
+  end for
+  return cmd
+end task
+
+define task AbortWithMessage with parameter message
+  print error message
+  run task CleanupOnExit
+  exit with code 1
+end task
+
+define task Ohai with parameter args_list
+  set local joined to result of task ShellJoin with args_list
+  print tty_blue plus "==>" plus tty_bold plus " " plus joined plus tty_reset
+end task
+
+define task OhaiText with parameter message
+  print tty_blue plus "==>" plus tty_bold plus " " plus message plus tty_reset
+end task
+
+define task WarnText with parameter message
+  set local clean_msg to result of task Chomp with message
+  print error tty_red plus "Warning" plus tty_reset plus ": " plus clean_msg
+end task
+
+define task PrintUsageAndExit with parameter status_code
+  set text usage_banner to multiline block
+Homebrew Installer
+Usage: [NONINTERACTIVE=1] [CI=1] oxygen --run homebrew_install.o2 [options]
+    -p, --path=PATH  Set the installation prefix (no longer than the default).
+    -h, --help       Display this message.
+    NONINTERACTIVE   Install without prompting for user input
+    CI               Install in CI mode (e.g. do not prompt for user input)
+end text
+  print usage_banner
+  run task CleanupOnExit
+  exit with code status_code
+end task
+
+note: ============================================================================
+note: Early Environment & Blockfile Validation
+note: ============================================================================
+
+if not (environment variable "CI" is empty) and not (environment variable "INTERACTIVE" is empty) then
+  run task AbortWithMessage with "Cannot run force-interactive mode in CI."
+end if
+
+if not (environment variable "INTERACTIVE" is empty) and not (environment variable "NONINTERACTIVE" is empty) then
+  run task AbortWithMessage with "Both $INTERACTIVE and $NONINTERACTIVE are set. Please unset at least one variable and try again."
+end if
+
+if environment variable "POSIXLY_CORRECT" is set then
+  run task AbortWithMessage with "Oxygen installer must not run in POSIX mode. Please unset POSIXLY_CORRECT and try again."
+end if
+
+if file "/etc/homebrew/brew.no_install" exists then
+  set text brew_no_install to contents of file "/etc/homebrew/brew.no_install"
+  if brew_no_install is not empty then
+    run task AbortWithMessage with ("Homebrew cannot be installed because " plus brew_no_install plus ".")
+  else
+    run task AbortWithMessage with "Homebrew cannot be installed because /etc/homebrew/brew.no_install exists!"
+  end if
+end if
+
+note: ============================================================================
+note: Command Line Argument Parsing
+note: ============================================================================
+
+set text HOMEBREW_PREFIX to ""
+set list cli_args to command line arguments
+set number arg_count to number of arguments
+set number arg_idx to 0
+
+while arg_idx is less than arg_count do
+  set text current_arg to item arg_idx of cli_args
+  if current_arg is equal to "-p" or current_arg is equal to "--path" then
+    set number next_idx to arg_idx plus 1
+    if next_idx is greater than or equal to arg_count then
+      run task AbortWithMessage with (current_arg plus " requires a path.")
+    end if
+    set text next_arg to item next_idx of cli_args
+    if next_arg is empty then
+      run task AbortWithMessage with (current_arg plus " requires a path.")
+    end if
+    set text HOMEBREW_PREFIX to next_arg
+    add 2 to arg_idx
+  else
+    if current_arg starts with "-p" then
+      set text HOMEBREW_PREFIX to remove prefix "-p" from current_arg
+      add 1 to arg_idx
+    else
+      if current_arg starts with "--path=" then
+        set text HOMEBREW_PREFIX to remove prefix "--path=" from current_arg
+        if HOMEBREW_PREFIX is empty then
+          run task AbortWithMessage with "--path requires a path."
+        end if
+        add 1 to arg_idx
+      else
+        if current_arg is equal to "-h" or current_arg is equal to "--help" then
+          run task PrintUsageAndExit with 0
+        else
+          run task WarnText with ("Unrecognized option: '" plus current_arg plus "'")
+          run task PrintUsageAndExit with 1
+        end if
+      end if
+    end if
+  end if
+end while
+
+note: ============================================================================
+note: Interactivity & User Detection
+note: ============================================================================
+
+set text NONINTERACTIVE_FLAG to environment variable "NONINTERACTIVE"
+set text CI_FLAG to environment variable "CI"
+set text INTERACTIVE_FLAG to environment variable "INTERACTIVE"
+
+if NONINTERACTIVE_FLAG is empty then
+  if CI_FLAG is not empty then
+    run task WarnText with "Running in non-interactive mode because `$CI` is set."
+    set text NONINTERACTIVE_FLAG to "1"
+  else
+    if not standard input is a terminal then
+      if INTERACTIVE_FLAG is empty then
+        run task WarnText with "Running in non-interactive mode because `stdin` is not a TTY."
+        set text NONINTERACTIVE_FLAG to "1"
+      else
+        run task WarnText with "Running in interactive mode despite `stdin` not being a TTY because `$INTERACTIVE` is set."
+      end if
+    end if
+  end if
+else
+  run task OhaiText with "Running in non-interactive mode because `$NONINTERACTIVE` is set."
+end if
+
+set text CURRENT_USER to environment variable "USER"
+if CURRENT_USER is empty then
+  set text CURRENT_USER to current user name
+  set environment variable USER to CURRENT_USER
+end if
+set text HOME_DIR to environment variable "HOME"
+
+note: ============================================================================
+note: Operating System, Architecture & Default Paths
+note: ============================================================================
+
+set text OS_NAME to operating system name
+set boolean HOMEBREW_ON_LINUX to false
+set boolean HOMEBREW_ON_MACOS to false
+
+if OS_NAME is equal to "Linux" then
+  set boolean HOMEBREW_ON_LINUX to true
+else
+  if OS_NAME is equal to "Darwin" then
+    set boolean HOMEBREW_ON_MACOS to true
+  else
+    run task AbortWithMessage with "Homebrew is only supported on macOS and Linux."
+  end if
+end if
+
+set text UNAME_MACHINE to machine architecture
+set text GROUP_CHMOD to "g+rwx"
+set text HOMEBREW_PREFIX_DEFAULT to ""
+set text HOMEBREW_CACHE to ""
+set text CHOWN_BIN to ""
+set text CHGRP_BIN to ""
+set text TOUCH_BIN to ""
+set text TARGET_GROUP to ""
+
+if HOMEBREW_ON_MACOS is equal to true then
+  if UNAME_MACHINE is not equal to "arm64" then
+    run task AbortWithMessage with "Homebrew on macOS is only supported on Apple Silicon processors!"
+  end if
+  set text HOMEBREW_PREFIX_DEFAULT to "/opt/homebrew"
+  set text HOMEBREW_CACHE to HOME_DIR plus "/Library/Caches/Homebrew"
+  set text CHOWN_BIN to "/usr/sbin/chown"
+  set text CHGRP_BIN to "/usr/bin/chgrp"
+  set text TOUCH_BIN to "/usr/bin/touch"
+  set text TARGET_GROUP to "admin"
+
+  run system command "id -Gn" capturing output into user_group_names
+  if not ((" " plus user_group_names plus " ") contains " admin ") then
+    run system command "id -gn" capturing output into TARGET_GROUP
+    if TARGET_GROUP is equal to "staff" then
+      set text GROUP_CHMOD to "go-w"
+      set file creation mask to "0022"
+    end if
+  end if
+else
+  set text HOMEBREW_PREFIX_DEFAULT to "/home/linuxbrew/.linuxbrew"
+  set text HOMEBREW_CACHE to HOME_DIR plus "/.cache/Homebrew"
+  set text CHOWN_BIN to "/bin/chown"
+  set text CHGRP_BIN to "/bin/chgrp"
+  set text TOUCH_BIN to "/bin/touch"
+  run system command "id -gn" capturing output into TARGET_GROUP
+  if TARGET_GROUP is empty then
+    set text TARGET_GROUP to current group name
+  end if
+end if
+
+set list INSTALL_CMD to ["/usr/bin/install", "-d", "-o", CURRENT_USER, "-g", TARGET_GROUP, "-m", "0755"]
+set text CHMOD_BIN to "/bin/chmod"
+set list MKDIR_CMD to ["/bin/mkdir", "-p"]
+
+if HOMEBREW_PREFIX is empty then
+  set text HOMEBREW_PREFIX to HOMEBREW_PREFIX_DEFAULT
+end if
+set text HOMEBREW_PREFIX to remove suffix "/" from HOMEBREW_PREFIX
+
+if not (HOMEBREW_PREFIX starts with "/") then
+  run task AbortWithMessage with "The Homebrew prefix must be an absolute path."
+end if
+
+set text prefix_parent to HOMEBREW_PREFIX
+while not (path prefix_parent exists) do
+  set text prefix_parent to parent directory of prefix_parent
+  if prefix_parent is empty then
+    set text prefix_parent to "/"
+  end if
+end while
+
+if HOMEBREW_PREFIX is not equal to HOMEBREW_PREFIX_DEFAULT then
+  set text clean_parent to remove suffix "/" from prefix_parent
+  set text quoted_parent to result of task ShellQuote with prefix_parent
+  run system command ("cd -P " plus quoted_parent plus " && pwd") capturing output into resolved_pwd
+  if last exit code is not equal to 0 then
+    run task AbortWithMessage with ("Cannot access " plus prefix_parent plus ".")
+  end if
+  set text resolved_pwd to remove suffix "/" from resolved_pwd
+  set text prefix_suffix to remove prefix clean_parent from HOMEBREW_PREFIX
+  set text HOMEBREW_PREFIX to resolved_pwd plus prefix_suffix
+end if
+
+set text prefix_check to HOMEBREW_PREFIX plus "/"
+if prefix_check is equal to "/" or prefix_check is equal to "/usr/" or (prefix_check matches regex "[ \t\r\n\v\f:]") or (prefix_check contains "//") or (prefix_check contains "/./") or (prefix_check contains "/../") then
+  run task AbortWithMessage with ("Invalid Homebrew prefix: " plus HOMEBREW_PREFIX)
+end if
+
+if length of HOMEBREW_PREFIX is greater than length of HOMEBREW_PREFIX_DEFAULT then
+  run task AbortWithMessage with ("The Homebrew prefix \"" plus HOMEBREW_PREFIX plus "\" is longer than the default prefix \"" plus HOMEBREW_PREFIX_DEFAULT plus "\".")
+end if
+
+set text HOMEBREW_REPOSITORY to HOMEBREW_PREFIX plus "/Homebrew"
+if HOMEBREW_ON_MACOS is equal to true then
+  set text HOMEBREW_REPOSITORY to HOMEBREW_PREFIX
+end if
+
+set text HOMEBREW_BREW_DEFAULT_GIT_REMOTE to "https://github.com/Homebrew/brew"
+set text HOMEBREW_CORE_DEFAULT_GIT_REMOTE to "https://github.com/Homebrew/homebrew-core"
+
+set text HOMEBREW_BREW_GIT_REMOTE to environment variable "HOMEBREW_BREW_GIT_REMOTE"
+if HOMEBREW_BREW_GIT_REMOTE is empty then
+  set text HOMEBREW_BREW_GIT_REMOTE to HOMEBREW_BREW_DEFAULT_GIT_REMOTE
+end if
+
+set text HOMEBREW_CORE_GIT_REMOTE to environment variable "HOMEBREW_CORE_GIT_REMOTE"
+if HOMEBREW_CORE_GIT_REMOTE is empty then
+  set text HOMEBREW_CORE_GIT_REMOTE to HOMEBREW_CORE_DEFAULT_GIT_REMOTE
+end if
+
+if HOMEBREW_BREW_GIT_REMOTE is equal to (HOMEBREW_BREW_DEFAULT_GIT_REMOTE plus ".git") then
+  set text HOMEBREW_BREW_GIT_REMOTE to HOMEBREW_BREW_DEFAULT_GIT_REMOTE
+end if
+if HOMEBREW_CORE_GIT_REMOTE is equal to (HOMEBREW_CORE_DEFAULT_GIT_REMOTE plus ".git") then
+  set text HOMEBREW_CORE_GIT_REMOTE to HOMEBREW_CORE_DEFAULT_GIT_REMOTE
+end if
+
+set environment variable HOMEBREW_BREW_GIT_REMOTE to HOMEBREW_BREW_GIT_REMOTE
+set environment variable HOMEBREW_CORE_GIT_REMOTE to HOMEBREW_CORE_GIT_REMOTE
+
+set text MACOS_NEWEST_UNSUPPORTED to "28.0"
+set text MACOS_OLDEST_SUPPORTED to "15.0"
+set text REQUIRED_GIT_VERSION to "2.7.0"
+set text REQUIRED_RUBY_VERSION to "3.4"
+set text REQUIRED_GLIBC_VERSION to "2.13"
+set text REQUIRED_CURL_VERSION to "7.41.0"
+
+set environment variable HOMEBREW_NO_ANALYTICS_THIS_RUN to "1"
+set environment variable HOMEBREW_NO_ANALYTICS_MESSAGE_OUTPUT to "1"
+unset environment variable HAVE_SUDO_ACCESS
+
+set text HOMEBREW_NO_SUDO_FLAG to environment variable "HOMEBREW_NO_SUDO"
+if HOMEBREW_NO_SUDO_FLAG is empty and not (path "/usr/bin/sudo" is executable) then
+  set environment variable HOMEBREW_NO_SUDO to "1"
+  set text HOMEBREW_NO_SUDO_FLAG to "1"
+end if
+
+set number HAVE_SUDO_CACHE to -1
+
+note: ============================================================================
+note: Privilege, Process Execution, Terminal & Version Helper Tasks
+note: ============================================================================
+
+define task HaveSudoAccess
+  set local no_sudo to environment variable "HOMEBREW_NO_SUDO"
+  if no_sudo is not empty or not (path "/usr/bin/sudo" is executable) then
+    return false
+  end if
+
+  set local sudo_args to ["/usr/bin/sudo"]
+  set local askpass to environment variable "SUDO_ASKPASS"
+  if askpass is not empty then
+    append "-A" to list sudo_args
+  else
+    if NONINTERACTIVE_FLAG is not empty then
+      append "-n" to list sudo_args
+    end if
+  end if
+
+  if HAVE_SUDO_CACHE is less than 0 then
+    if NONINTERACTIVE_FLAG is not empty then
+      run task OhaiText with "Checking for `sudo` access..."
+    else
+      run task OhaiText with "Checking for `sudo` access (which may request your password)..."
+    end if
+
+    run system command "LC_ALL=C /usr/bin/sudo -n -k -l 2>&1" capturing output into sudo_output
+    if last exit code is not equal to 0 then
+      if (sudo_output contains "The \"no new privileges\" flag is set") or (sudo_output contains "effective uid is not 0") or (sudo_output contains "must be owned by uid 0 and have the setuid bit set") or (sudo_output contains " is not in the sudoers file.") or (sudo_output contains " is not allowed to run sudo on ") or (sudo_output contains " may not run sudo on ") then
+        set environment variable HOMEBREW_NO_SUDO to "1"
+        set HAVE_SUDO_CACHE to 0
+        return false
+      end if
+    end if
+
+    run system command "/usr/bin/sudo -n -v" quietly
+    if last exit code is not equal to 0 then
+      set sudo_cleanup_registered to true
+    end if
+
+    set local sudo_prefix to result of task BuildShellCommand with sudo_args
+    if NONINTERACTIVE_FLAG is not empty then
+      run system command (sudo_prefix plus " -l mkdir") quietly
+      if last exit code is equal to 0 then
+        set HAVE_SUDO_CACHE to 1
+      else
+        set HAVE_SUDO_CACHE to 0
+      end if
+    else
+      run system command (sudo_prefix plus " -v")
+      if last exit code is equal to 0 then
+        run system command (sudo_prefix plus " -l mkdir") quietly
+        if last exit code is equal to 0 then
+          set HAVE_SUDO_CACHE to 1
+        else
+          set HAVE_SUDO_CACHE to 0
+        end if
+      else
+        set HAVE_SUDO_CACHE to 0
+      end if
+    end if
+  end if
+
+  return HAVE_SUDO_CACHE is equal to 1
+end task
+
+define task ExecuteCommandList with parameter args_list
+  set local cmd to result of task BuildShellCommand with args_list
+  run system command cmd
+  if last exit code is not equal to 0 then
+    set local joined to result of task ShellJoin with args_list
+    run task AbortWithMessage with ("Failed during: " plus joined)
+  end if
+end task
+
+define task RetryCommandList with parameters max_tries, args_list
+  set local remaining to max_tries
+  set local pause_sec to 2
+  set local cmd to result of task BuildShellCommand with args_list
+  run system command cmd
+  if last exit code is equal to 0 then
+    return true
+  end if
+
+  subtract 1 from remaining
+  while remaining is greater than 0 do
+    set local joined to result of task ShellJoin with args_list
+    run task WarnText with ("Trying again in " plus pause_sec plus " seconds: " plus joined)
+    sleep for pause_sec seconds
+    multiply pause_sec by 2
+    run system command cmd
+    if last exit code is equal to 0 then
+      return true
+    end if
+    subtract 1 from remaining
+  end while
+
+  set local joined to result of task ShellJoin with args_list
+  run task AbortWithMessage with ("Failed " plus max_tries plus " times doing: " plus joined)
+end task
+
+define task ExecuteSudoCommandList with parameter args_list
+  set local cmd to result of task BuildShellCommand with args_list
+  run system command cmd quietly
+  if last exit code is equal to 0 then
+    return
+  end if
+
+  set local exec_args to []
+  set local uid_val to current user id
+  set local has_sudo to false
+  if uid_val is not equal to 0 then
+    set local has_sudo to result of task HaveSudoAccess
+  end if
+
+  if uid_val is not equal to 0 and has_sudo is equal to true then
+    append "/usr/bin/sudo" to list exec_args
+    set local askpass to environment variable "SUDO_ASKPASS"
+    if askpass is not empty then
+      append "-A" to list exec_args
+    end if
+    for each a in args_list do
+      append a to list exec_args
+    end for
+    run task Ohai with exec_args
+    run task ExecuteCommandList with exec_args
+  else
+    run task Ohai with args_list
+    run task ExecuteCommandList with args_list
+  end if
+end task
+
+define task ReadSingleCharRaw
+  run system command "/bin/stty -g" capturing output into save_state
+  run system command "/bin/stty raw -echo"
+  read character into single_ch
+  run system command ("/bin/stty " plus save_state)
+  return single_ch
+end task
+
+define task RingBell
+  if standard output is a terminal then
+    print without newline "\a"
+  end if
+end task
+
+define task WaitForUser
+  print ""
+  print "Press " plus tty_bold plus "RETURN" plus tty_reset plus "/" plus tty_bold plus "ENTER" plus tty_reset plus " to continue or any other key to abort:"
+  set local ch to result of task ReadSingleCharRaw
+  if ch is not equal to "\r" and ch is not equal to "\n" then
+    run task CleanupOnExit
+    exit with code 1
+  end if
+end task
+
+define task MajorMinor with parameter ver_str
+  set local parts to split ver_str by "."
+  set local maj to item 0 of parts
+  set local min to "0"
+  if length of parts is greater than or equal to 2 then
+    set local min to item 1 of parts
+  end if
+  return maj plus "." plus min
+end task
+
+define task VersionGE with parameters v1, v2
+  set local p1 to split v1 by "."
+  set local p2 to split v2 by "."
+  set local maj1 to (item 0 of p1) minus 0
+  set local maj2 to (item 0 of p2) minus 0
+  set local min1 to 0
+  set local min2 to 0
+  if length of p1 is greater than or equal to 2 then
+    set local min1 to (item 1 of p1) minus 0
+  end if
+  if length of p2 is greater than or equal to 2 then
+    set local min2 to (item 1 of p2) minus 0
+  end if
+  if maj1 is greater than maj2 then
+    return true
+  end if
+  if maj1 is equal to maj2 and min1 is greater than or equal to min2 then
+    return true
+  end if
+  return false
+end task
+
+define task VersionLT with parameters v1, v2
+  set local p1 to split v1 by "."
+  set local p2 to split v2 by "."
+  set local maj1 to (item 0 of p1) minus 0
+  set local maj2 to (item 0 of p2) minus 0
+  set local min1 to 0
+  set local min2 to 0
+  if length of p1 is greater than or equal to 2 then
+    set local min1 to (item 1 of p1) minus 0
+  end if
+  if length of p2 is greater than or equal to 2 then
+    set local min2 to (item 1 of p2) minus 0
+  end if
+  if maj1 is less than maj2 then
+    return true
+  end if
+  if maj1 is equal to maj2 and min1 is less than min2 then
+    return true
+  end if
+  return false
+end task
+
+define task CheckRunCommandAsRoot
+  set local uid_val to current user id
+  if uid_val is not equal to 0 then
+    return
+  end if
+  if file "/.dockerenv" exists or file "/run/.containerenv" exists then
+    return
+  end if
+  if file "/proc/1/cgroup" exists then
+    run system command "grep -E 'azpl_job|actions_job|docker|garden|kubepods' -q /proc/1/cgroup" quietly
+    if last exit code is equal to 0 then
+      return
+    end if
+  end if
+  run task AbortWithMessage with "Don't run this as root!"
+end task
+
+define task ShouldInstallCommandLineTools
+  if HOMEBREW_ON_LINUX is equal to true then
+    return false
+  end if
+  if path "/Library/Developer/CommandLineTools/usr/bin/git" exists then
+    return false
+  end if
+  return result of task HaveSudoAccess
+end task
+
+define task UserOnlyChmod with parameter target_path
+  if not (directory target_path exists) then
+    return false
+  end if
+  set local perm to file permissions of target_path
+  if perm is equal to "750" or perm is equal to "751" or perm is equal to "754" or perm is equal to "755" then
+    return false
+  end if
+  return true
+end task
+
+define task ExistsButNotWritable with parameter target_path
+  if not (path target_path exists) then
+    return false
+  end if
+  if path target_path is readable and path target_path is writable and path target_path is executable then
+    return false
+  end if
+  return true
+end task
+
+define task FileNotOwned with parameter target_path
+  set local owner_id to file owner of target_path
+  set local uid_val to current user id
+  return owner_id is not equal to uid_val
+end task
+
+define task FileNotGroupOwned with parameter target_path
+  set local fg to file group of target_path
+  set local q_user to result of task ShellQuote with CURRENT_USER
+  run system command ("id -G " plus q_user) capturing output into gids_str
+  return not ((" " plus gids_str plus " ") contains (" " plus fg plus " "))
+end task
+
+define task TestRuby with parameter ruby_bin
+  if not (path ruby_bin is executable) then
+    return false
+  end if
+  set local q_ruby to result of task ShellQuote with ruby_bin
+  run system command (q_ruby plus " --enable-frozen-string-literal --disable=gems,did_you_mean,rubyopt -rrubygems -e \"abort if Gem::Version.new(RUBY_VERSION) < Gem::Version.new('" plus REQUIRED_RUBY_VERSION plus "')\" 2>/dev/null") quietly
+  return last exit code is equal to 0
+end task
+
+define task TestCurl with parameter curl_bin
+  if not (path curl_bin is executable) then
+    return false
+  end if
+  if curl_bin is equal to "/snap/bin/curl" then
+    run task WarnText with ("Ignoring " plus curl_bin plus " (curl snap is too restricted)")
+    return false
+  end if
+  set local q_curl to result of task ShellQuote with curl_bin
+  run system command (q_curl plus " --version 2>/dev/null") capturing output into curl_ver_out
+  set local parts_paren to split curl_ver_out by " ("
+  set local head_part to item 0 of parts_paren
+  set local words to split head_part by " "
+  set local raw_ver to ""
+  if length of words is greater than or equal to 2 then
+    set local raw_ver to item 1 of words
+  end if
+  set local mm_cur to result of task MajorMinor with raw_ver
+  set local mm_req to result of task MajorMinor with REQUIRED_CURL_VERSION
+  return result of task VersionGE with mm_cur, mm_req
+end task
+
+define task TestGit with parameter git_bin
+  if not (path git_bin is executable) then
+    return false
+  end if
+  if HOMEBREW_ON_MACOS is equal to true and git_bin is equal to "/usr/bin/git" then
+    return false
+  end if
+  set local q_git to result of task ShellQuote with git_bin
+  run system command (q_git plus " --version 2>/dev/null") capturing output into git_ver_out
+  if last exit code is not equal to 0 then
+    return false
+  end if
+  if git_ver_out starts with "git version " then
+    set local words to split git_ver_out by " "
+    set local raw_ver to item 2 of words
+    set local mm_cur to result of task MajorMinor with raw_ver
+    set local mm_req to result of task MajorMinor with REQUIRED_GIT_VERSION
+    return result of task VersionGE with mm_cur, mm_req
+  else
+    run task AbortWithMessage with ("Unexpected Git version: '" plus git_ver_out plus "'!")
+    return false
+  end if
+end task
+
+define task FindTool with parameter tool_name
+  set local path_env to environment variable "PATH"
+  set local path_dirs to split path_env by ":"
+  for each dir_entry in path_dirs do
+    if dir_entry is not empty then
+      set local clean_dir to remove suffix "/" from dir_entry
+      set local candidate to clean_dir plus "/" plus tool_name
+      if path candidate is executable then
+        if not (candidate starts with "/") then
+          run task WarnText with ("Ignoring " plus candidate plus " (relative paths don't work)")
+        else
+          set local ok to false
+          if tool_name is equal to "git" then
+            set local ok to result of task TestGit with candidate
+          end if
+          if tool_name is equal to "curl" then
+            set local ok to result of task TestCurl with candidate
+          end if
+          if tool_name is equal to "ruby" then
+            set local ok to result of task TestRuby with candidate
+          end if
+          if ok is equal to true then
+            return candidate
+          end if
+        end if
+      end if
+    end if
+  end for
+  return ""
+end task
+
+define task NoUsableRuby
+  set local found_ruby to result of task FindTool with "ruby"
+  if found_ruby is empty then
+    return true
+  end if
+  run system command "ruby -e \"require 'erb'\"" quietly
+  return last exit code is not equal to 0
+end task
+
+define task OutdatedGlibc
+  run system command "ldd --version 2>/dev/null | sed -n '1p' | grep -o '[0-9.]*$' | grep -o '^[0-9]\\+\\.[0-9]\\+'" capturing output into glibc_version
+  return result of task VersionLT with glibc_version, REQUIRED_GLIBC_VERSION
+end task
+
+define task CommandExistsInPath with parameter cmd_name
+  run system command ("command -v " plus cmd_name) quietly
+  return last exit code is equal to 0
+end task
+
+note: ============================================================================
+note: Linux Ruby / Glibc Requirement Check
+note: ============================================================================
+
+if HOMEBREW_ON_LINUX is equal to true then
+  set boolean ruby_missing to result of task NoUsableRuby
+  if ruby_missing is equal to true then
+    set boolean glibc_old to result of task OutdatedGlibc
+    if glibc_old is equal to true then
+      set text ruby_abort_msg to multiline block
+Homebrew requires Ruby VERSION_RUBY which was not found on your system.
+Homebrew portable Ruby requires Glibc version VERSION_GLIBC or newer,
+and your Glibc version is too old. See:
+  UNDERLINE_STARThttps://docs.brew.sh/Homebrew-on-Linux#requirementsUNDERLINE_END
+Please install Ruby VERSION_RUBY and add its location to your PATH.
+end text
+      set text ruby_abort_msg to replace "VERSION_RUBY" with REQUIRED_RUBY_VERSION in ruby_abort_msg
+      set text ruby_abort_msg to replace "VERSION_GLIBC" with REQUIRED_GLIBC_VERSION in ruby_abort_msg
+      set text ruby_abort_msg to replace "UNDERLINE_START" with tty_underline in ruby_abort_msg
+      set text ruby_abort_msg to replace "UNDERLINE_END" with tty_reset in ruby_abort_msg
+      run task AbortWithMessage with ruby_abort_msg
+    else
+      set environment variable HOMEBREW_FORCE_VENDOR_RUBY to "1"
+    end if
+  end if
+end if
+
+note: Change cwd to /usr so sudo/git never fail on nonexistent working directory
+change directory to "/usr"
+if last exit code is not equal to 0 then
+  run task CleanupOnExit
+  exit with code 1
+end if
+
+note: ============================================================================
+note: System Pre-flight Checks
+note: ============================================================================
+
+set boolean parent_ok to false
+if directory prefix_parent exists and path prefix_parent is writable and path prefix_parent is executable then
+  set boolean parent_ok to true
+end if
+if not parent_ok then
+  set boolean can_sudo to result of task HaveSudoAccess
+  if not can_sudo then
+    run task AbortWithMessage with ("Insufficient permissions to install Homebrew to \"" plus HOMEBREW_PREFIX plus "\".")
+  end if
+end if
+
+set boolean ADD_PATHS_D to false
+if directory "/etc/paths.d" exists and HOMEBREW_PREFIX is equal to "/opt/homebrew" then
+  if result of task HaveSudoAccess is equal to true then
+    set boolean ADD_PATHS_D to true
+  end if
+end if
+
+set text HOMEBREW_CORE to HOMEBREW_REPOSITORY plus "/Library/Taps/homebrew/homebrew-core"
+
+run task CheckRunCommandAsRoot
+
+if directory HOMEBREW_PREFIX exists and not (path HOMEBREW_PREFIX is executable) then
+  set text perm_err to multiline block
+The Homebrew prefix UNDER_PREFIX exists but is not searchable.
+If this is not intentional, please restore the default permissions and
+try running the installer again:
+    sudo chmod 775 RAW_PREFIX
+end text
+  set text perm_err to replace "UNDER_PREFIX" with (tty_underline plus HOMEBREW_PREFIX plus tty_reset) in perm_err
+  set text perm_err to replace "RAW_PREFIX" with HOMEBREW_PREFIX in perm_err
+  run task AbortWithMessage with perm_err
+end if
+
+if HOMEBREW_ON_LINUX is equal to true and UNAME_MACHINE is not equal to "x86_64" and UNAME_MACHINE is not equal to "aarch64" then
+  run task AbortWithMessage with "Homebrew on Linux is only supported on Intel x86_64 and ARM64 processors!"
+end if
+
+if HOMEBREW_ON_MACOS is equal to true then
+  run system command "/usr/bin/sw_vers -productVersion 2>/dev/null" capturing output into raw_macos_ver
+  set text macos_version to result of task MajorMinor with raw_macos_ver
+  set boolean too_new to result of task VersionGE with macos_version, MACOS_NEWEST_UNSUPPORTED
+  set boolean too_old to result of task VersionLT with macos_version, MACOS_OLDEST_SUPPORTED
+  if too_new is equal to true or too_old is equal to true then
+    set text who_str to "We"
+    set text what_str to ""
+    if too_new is equal to true then
+      set text what_str to "pre-release version"
+    else
+      set text who_str to "We (and Apple)"
+      set text what_str to "old version"
+    end if
+    run task OhaiText with ("You are using macOS " plus macos_version plus ".")
+    run task OhaiText with (who_str plus " do not provide support for this " plus what_str plus ".")
+    print "This installation may not succeed."
+    print "After installation, you will encounter build failures with some formulae."
+    print "Please create pull requests instead of asking for help on Homebrew's GitHub,"
+    print "Twitter or any other official channels. You are responsible for resolving any"
+    print "issues you experience while you are running this " plus what_str plus "."
+  end if
+end if
+
+note: ============================================================================
+note: Plan Directories & Permission Adjustments
+note: ============================================================================
+
+run task OhaiText with "This script will install:"
+print HOMEBREW_PREFIX plus "/bin/brew"
+print HOMEBREW_PREFIX plus "/share/doc/homebrew"
+print HOMEBREW_PREFIX plus "/share/man/man1/brew.1"
+print HOMEBREW_PREFIX plus "/share/zsh/site-functions/_brew"
+print HOMEBREW_PREFIX plus "/etc/bash_completion.d/brew"
+print HOMEBREW_REPOSITORY
+if ADD_PATHS_D is equal to true then
+  print "/etc/paths.d/homebrew"
+end if
+
+set list writable_dirs to ["bin", "etc", "include", "lib", "libexec", "sbin", "share", "opt", "var", "Frameworks", "etc/bash_completion.d", "lib/pkgconfig", "share/aclocal", "share/doc", "share/info", "share/locale", "share/man", "share/man/man1", "share/man/man2", "share/man/man3", "share/man/man4", "share/man/man5", "share/man/man6", "share/man/man7", "share/man/man8", "var/log", "var/homebrew", "var/homebrew/linked", "bin/brew"]
+
+set list group_chmods to []
+for each dir_rel in writable_dirs do
+  set text full_dir to HOMEBREW_PREFIX plus "/" plus dir_rel
+  if result of task ExistsButNotWritable with full_dir is equal to true then
+    append full_dir to list group_chmods
+  end if
+end for
+
+set list zsh_dirs to [HOMEBREW_PREFIX plus "/share/zsh", HOMEBREW_PREFIX plus "/share/zsh/site-functions"]
+
+set list create_rel_dirs to ["bin", "etc", "include", "lib", "libexec", "sbin", "share", "var", "opt", "share/zsh", "share/zsh/site-functions", "var/homebrew", "var/homebrew/linked", "Cellar", "Caskroom", "Frameworks"]
+set list mkdirs to []
+for each dir_rel in create_rel_dirs do
+  set text full_dir to HOMEBREW_PREFIX plus "/" plus dir_rel
+  if not (directory full_dir exists) then
+    append full_dir to list mkdirs
+  end if
+end for
+
+set list user_chmods to []
+set list mkdirs_user_only to []
+for each zdir in zsh_dirs do
+  if not (directory zdir exists) then
+    append zdir to list mkdirs_user_only
+  else
+    if result of task UserOnlyChmod with zdir is equal to true then
+      append zdir to list user_chmods
+    end if
+  end if
+end for
+
+set list chmods to []
+for each d in group_chmods do
+  append d to list chmods
+end for
+for each d in user_chmods do
+  append d to list chmods
+end for
+
+set list chowns to []
+set list chgrps to []
+for each d in chmods do
+  if result of task FileNotOwned with d is equal to true then
+    append d to list chowns
+  end if
+  if result of task FileNotGroupOwned with d is equal to true then
+    append d to list chgrps
+  end if
+end for
+
+if length of group_chmods is greater than 0 then
+  run task OhaiText with "The following existing directories will be made writable:"
+  for each d in group_chmods do
+    print d
+  end for
+end if
+
+if length of user_chmods is greater than 0 then
+  run task OhaiText with "The following existing directories will be made writable by user only:"
+  for each d in user_chmods do
+    print d
+  end for
+end if
+
+if length of chowns is greater than 0 then
+  run task OhaiText with ("The following existing directories will have their owner set to " plus tty_underline plus CURRENT_USER plus tty_reset plus ":")
+  for each d in chowns do
+    print d
+  end for
+end if
+
+if length of chgrps is greater than 0 then
+  run task OhaiText with ("The following existing directories will have their group set to " plus tty_underline plus TARGET_GROUP plus tty_reset plus ":")
+  for each d in chgrps do
+    print d
+  end for
+end if
+
+if length of mkdirs is greater than 0 then
+  run task OhaiText with "The following new directories will be created:"
+  for each d in mkdirs do
+    print d
+  end for
+end if
+
+if result of task ShouldInstallCommandLineTools is equal to true then
+  run task OhaiText with "The Xcode Command Line Tools will be installed."
+end if
+
+set text non_default_repos to ""
+set list additional_shellenv_commands to []
+if HOMEBREW_BREW_DEFAULT_GIT_REMOTE is not equal to HOMEBREW_BREW_GIT_REMOTE then
+  run task OhaiText with "HOMEBREW_BREW_GIT_REMOTE is set to a non-default URL:"
+  print tty_underline plus HOMEBREW_BREW_GIT_REMOTE plus tty_reset plus " will be used as the Homebrew/brew Git remote."
+  set text non_default_repos to "Homebrew/brew"
+  append ("export HOMEBREW_BREW_GIT_REMOTE=\"" plus HOMEBREW_BREW_GIT_REMOTE plus "\"") to list additional_shellenv_commands
+end if
+
+if HOMEBREW_CORE_DEFAULT_GIT_REMOTE is not equal to HOMEBREW_CORE_GIT_REMOTE then
+  run task OhaiText with "HOMEBREW_CORE_GIT_REMOTE is set to a non-default URL:"
+  print tty_underline plus HOMEBREW_CORE_GIT_REMOTE plus tty_reset plus " will be used as the Homebrew/homebrew-core Git remote."
+  if non_default_repos is not empty then
+    set text non_default_repos to non_default_repos plus " and "
+  end if
+  set text non_default_repos to non_default_repos plus "Homebrew/homebrew-core"
+  append ("export HOMEBREW_CORE_GIT_REMOTE=\"" plus HOMEBREW_CORE_GIT_REMOTE plus "\"") to list additional_shellenv_commands
+end if
+
+if not (environment variable "HOMEBREW_NO_INSTALL_FROM_API" is empty) then
+  run task OhaiText with "HOMEBREW_NO_INSTALL_FROM_API is set."
+  print "Homebrew/homebrew-core will be tapped during this " plus tty_bold plus "install" plus tty_reset plus " run."
+end if
+
+if NONINTERACTIVE_FLAG is empty then
+  run task RingBell
+  run task WaitForUser
+end if
+
+note: ============================================================================
+note: Create Prefix, Cache & Set Ownership/Permissions
+note: ============================================================================
+
+if directory HOMEBREW_PREFIX exists then
+  if length of chmods is greater than 0 then
+    set list cmd_args to [CHMOD_BIN, "u+rwx"]
+    for each d in chmods do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+  if length of group_chmods is greater than 0 then
+    set list cmd_args to [CHMOD_BIN, GROUP_CHMOD]
+    for each d in group_chmods do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+  if length of user_chmods is greater than 0 then
+    set list cmd_args to [CHMOD_BIN, "go-w"]
+    for each d in user_chmods do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+  if length of chowns is greater than 0 then
+    set list cmd_args to [CHOWN_BIN, CURRENT_USER]
+    for each d in chowns do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+  if length of chgrps is greater than 0 then
+    set list cmd_args to [CHGRP_BIN, TARGET_GROUP]
+    for each d in chgrps do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+else
+  set list cmd_args to []
+  for each part in INSTALL_CMD do
+    append part to list cmd_args
+  end for
+  append HOMEBREW_PREFIX to list cmd_args
+  run task ExecuteSudoCommandList with cmd_args
+end if
+
+if length of mkdirs is greater than 0 then
+  set list cmd_args to []
+  for each part in MKDIR_CMD do
+    append part to list cmd_args
+  end for
+  for each d in mkdirs do
+    append d to list cmd_args
+  end for
+  run task ExecuteSudoCommandList with cmd_args
+
+  set list cmd_args to [CHMOD_BIN, ("u=rwx," plus GROUP_CHMOD)]
+  for each d in mkdirs do
+    append d to list cmd_args
+  end for
+  run task ExecuteSudoCommandList with cmd_args
+
+  if length of mkdirs_user_only is greater than 0 then
+    set list cmd_args to [CHMOD_BIN, "go-w"]
+    for each d in mkdirs_user_only do
+      append d to list cmd_args
+    end for
+    run task ExecuteSudoCommandList with cmd_args
+  end if
+
+  set list cmd_args to [CHOWN_BIN, CURRENT_USER]
+  for each d in mkdirs do
+    append d to list cmd_args
+  end for
+  run task ExecuteSudoCommandList with cmd_args
+
+  set list cmd_args to [CHGRP_BIN, TARGET_GROUP]
+  for each d in mkdirs do
+    append d to list cmd_args
+  end for
+  run task ExecuteSudoCommandList with cmd_args
+end if
+
+if not (directory HOMEBREW_REPOSITORY exists) then
+  run task ExecuteSudoCommandList with ["/bin/mkdir", "-p", HOMEBREW_REPOSITORY]
+end if
+run task ExecuteSudoCommandList with [CHOWN_BIN, "-R", (CURRENT_USER plus ":" plus TARGET_GROUP), HOMEBREW_REPOSITORY]
+
+if not (directory HOMEBREW_CACHE exists) then
+  run task ExecuteCommandList with ["/bin/mkdir", "-p", HOMEBREW_CACHE]
+end if
+if result of task ExistsButNotWritable with HOMEBREW_CACHE is equal to true then
+  run task ExecuteSudoCommandList with [CHMOD_BIN, ("u+rwx," plus GROUP_CHMOD), HOMEBREW_CACHE]
+end if
+if result of task FileNotOwned with HOMEBREW_CACHE is equal to true then
+  run task ExecuteSudoCommandList with [CHOWN_BIN, "-R", CURRENT_USER, HOMEBREW_CACHE]
+end if
+if result of task FileNotGroupOwned with HOMEBREW_CACHE is equal to true then
+  run task ExecuteSudoCommandList with [CHGRP_BIN, "-R", TARGET_GROUP, HOMEBREW_CACHE]
+end if
+if GROUP_CHMOD is equal to "go-w" then
+  run task ExecuteSudoCommandList with [CHMOD_BIN, "-R", "go-w", HOMEBREW_PREFIX, HOMEBREW_CACHE]
+end if
+if directory HOMEBREW_CACHE exists then
+  run task ExecuteCommandList with [TOUCH_BIN, (HOMEBREW_CACHE plus "/.cleaned")]
+end if
+
+note: ============================================================================
+note: macOS Xcode Command Line Tools Installation
+note: ============================================================================
+
+if result of task ShouldInstallCommandLineTools is equal to true then
+  run task OhaiText with "Searching online for the Command Line Tools"
+  set text clt_placeholder to "/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress"
+  run task ExecuteSudoCommandList with [TOUCH_BIN, clt_placeholder]
+
+  set text clt_label_cmd to "/usr/sbin/softwareupdate -l | grep -B 1 -E 'Command Line Tools' | awk -F'*' '/^ *\\*/ {print $2}' | sed -e 's/^ *Label: //' -e 's/^ *//' | sort -V | tail -n1"
+  run system command clt_label_cmd capturing output into clt_label
+  set text clt_label to result of task Chomp with clt_label
+
+  if clt_label is not empty then
+    run task OhaiText with ("Installing " plus clt_label)
+    run task ExecuteSudoCommandList with ["/usr/sbin/softwareupdate", "-i", clt_label]
+    run task ExecuteSudoCommandList with ["/usr/bin/xcode-select", "--switch", "/Library/Developer/CommandLineTools"]
+  end if
+  run system command ("/bin/rm -f " plus clt_placeholder) quietly
+end if
+
+if result of task ShouldInstallCommandLineTools is equal to true and standard input is a terminal then
+  run task OhaiText with "Installing the Command Line Tools (expect a GUI popup):"
+  run system command "/usr/bin/xcode-select --install"
+  if last exit code is equal to 0 then
+    print "Press any key when the installation has completed."
+    set text dummy_key to result of task ReadSingleCharRaw
+    run task ExecuteSudoCommandList with ["/usr/bin/xcode-select", "--switch", "/Library/Developer/CommandLineTools"]
+  else
+    run task WarnText with "Command Line Tools installation failed. Continuing Homebrew installation."
+  end if
+end if
+
+set text xcode_path to ""
+if HOMEBREW_ON_MACOS is equal to true then
+  run system command "/usr/bin/xcode-select --print-path 2>/dev/null" capturing output into xcode_path
+end if
+
+if xcode_path is not empty and xcode_path is not equal to "/" and path (xcode_path plus "/usr/bin/clang") is executable then
+  run system command "/usr/bin/xcrun clang 2>&1" capturing output into xcrun_output
+  if last exit code is not equal to 0 and (xcrun_output contains "license") then
+    set text license_msg to multiline block
+You have not agreed to the Xcode license.
+Before running the installer again please agree to the license by opening
+Xcode.app or running:
+    sudo xcodebuild -license
+end text
+    run task AbortWithMessage with license_msg
+  end if
+end if
+
+note: ============================================================================
+note: Git & cURL Toolchain Verification
+note: ============================================================================
+
+set text USABLE_GIT to result of task FindTool with "git"
+if HOMEBREW_ON_LINUX is equal to true then
+  if result of task CommandExistsInPath with "git" is equal to false then
+    run task AbortWithMessage with ("  You must install Git before installing Homebrew. See:\n    " plus tty_underline plus "https://docs.brew.sh/Installation" plus tty_reset)
+  end if
+  if USABLE_GIT is empty then
+    run task AbortWithMessage with ("  The version of Git that was found does not satisfy requirements for Homebrew.\n  Please install Git " plus REQUIRED_GIT_VERSION plus " or newer and add it to your PATH.")
+  end if
+else
+  if USABLE_GIT is empty and xcode_path is not empty and xcode_path is not equal to "/" then
+    set text USABLE_GIT to xcode_path plus "/usr/bin/git"
+  end if
+  if result of task TestGit with USABLE_GIT is equal to false then
+    run task AbortWithMessage with "A usable Git is required to install Homebrew. Install Git, Xcode or the Xcode Command Line Tools."
+  end if
+end if
+
+if USABLE_GIT is not equal to "/usr/bin/git" then
+  set environment variable HOMEBREW_GIT_PATH to USABLE_GIT
+  run task OhaiText with ("Found Git: " plus USABLE_GIT)
+end if
+
+if result of task CommandExistsInPath with "curl" is equal to false then
+  run task AbortWithMessage with ("You must install cURL before installing Homebrew. See:\n  " plus tty_underline plus "https://docs.brew.sh/Installation" plus tty_reset)
+else
+  if HOMEBREW_ON_LINUX is equal to true then
+    set text USABLE_CURL to result of task FindTool with "curl"
+    if USABLE_CURL is empty then
+      run task AbortWithMessage with ("The version of cURL that was found does not satisfy requirements for Homebrew.\nPlease install cURL " plus REQUIRED_CURL_VERSION plus " or newer and add it to your PATH.")
+    else
+      if USABLE_CURL is not equal to "/usr/bin/curl" then
+        set environment variable HOMEBREW_CURL_PATH to USABLE_CURL
+        run task OhaiText with ("Found cURL: " plus USABLE_CURL)
+      end if
+    end if
+  end if
+end if
+
+note: ============================================================================
+note: Download & Install Homebrew Repository
+note: ============================================================================
+
+run task OhaiText with "Downloading and installing Homebrew..."
+
+change directory to HOMEBREW_REPOSITORY
+if last exit code is not equal to 0 then
+  run task AbortWithMessage with ("Failed to enter directory: " plus HOMEBREW_REPOSITORY)
+end if
+
+run task ExecuteCommandList with [USABLE_GIT, "-c", "init.defaultBranch=main", "init", "--quiet"]
+run task ExecuteCommandList with [USABLE_GIT, "config", "remote.origin.url", HOMEBREW_BREW_GIT_REMOTE]
+run task ExecuteCommandList with [USABLE_GIT, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]
+run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "fetch.prune", "true"]
+run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "core.autocrlf", "false"]
+run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "core.symlinks", "true"]
+
+set list fetch_cmd_1 to [USABLE_GIT, "fetch", "--quiet"]
+if NONINTERACTIVE_FLAG is empty then
+  append "--progress" to list fetch_cmd_1
+end if
+append "--force" to list fetch_cmd_1
+append "origin" to list fetch_cmd_1
+run task RetryCommandList with 5, fetch_cmd_1
+
+set list fetch_cmd_2 to [USABLE_GIT, "fetch", "--quiet"]
+if NONINTERACTIVE_FLAG is empty then
+  append "--progress" to list fetch_cmd_2
+end if
+append "--force" to list fetch_cmd_2
+append "--tags" to list fetch_cmd_2
+append "origin" to list fetch_cmd_2
+run task RetryCommandList with 5, fetch_cmd_2
+
+set text q_git to result of task ShellQuote with USABLE_GIT
+run system command (q_git plus " show-ref --verify --quiet refs/remotes/origin/master") quietly
+if last exit code is equal to 0 then
+  run task ExecuteCommandList with [USABLE_GIT, "update-ref", "-d", "refs/remotes/origin/master"]
+end if
+
+run system command (q_git plus " remote set-head origin --auto >/dev/null")
+if last exit code is not equal to 0 then
+  run task AbortWithMessage with ("Failed during: " plus USABLE_GIT plus " remote set-head origin --auto")
+end if
+
+run system command (q_git plus " -c column.ui=never tag --list --sort=-version:refname | head -n1") capturing output into LATEST_GIT_TAG
+if LATEST_GIT_TAG is empty then
+  run task AbortWithMessage with "Failed to query latest Homebrew/brew Git tag."
+end if
+run task ExecuteCommandList with [USABLE_GIT, "checkout", "--quiet", "--force", "-B", "stable", LATEST_GIT_TAG]
+
+if HOMEBREW_REPOSITORY is not equal to HOMEBREW_PREFIX then
+  if HOMEBREW_REPOSITORY is equal to (HOMEBREW_PREFIX plus "/Homebrew") then
+    run task ExecuteCommandList with ["ln", "-sf", "../Homebrew/bin/brew", (HOMEBREW_PREFIX plus "/bin/brew")]
+  else
+    run task AbortWithMessage with "The Homebrew/brew repository should be placed in the Homebrew prefix directory."
+  end if
+end if
+
+if not (environment variable "HOMEBREW_NO_INSTALL_FROM_API" is empty) and not (directory HOMEBREW_CORE exists) then
+  run task OhaiText with "Tapping homebrew/core because `$HOMEBREW_NO_INSTALL_FROM_API` is set."
+  run task ExecuteCommandList with ["/bin/mkdir", "-p", HOMEBREW_CORE]
+  change directory to HOMEBREW_CORE
+  if last exit code is not equal to 0 then
+    run task AbortWithMessage with ("Failed to enter directory: " plus HOMEBREW_CORE)
+  end if
+
+  run task ExecuteCommandList with [USABLE_GIT, "-c", "init.defaultBranch=main", "init", "--quiet"]
+  run task ExecuteCommandList with [USABLE_GIT, "config", "remote.origin.url", HOMEBREW_CORE_GIT_REMOTE]
+  run task ExecuteCommandList with [USABLE_GIT, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]
+  run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "fetch.prune", "true"]
+  run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "core.autocrlf", "false"]
+  run task ExecuteCommandList with [USABLE_GIT, "config", "--bool", "core.symlinks", "true"]
+
+  set list core_fetch to [USABLE_GIT, "fetch", "--force", "--quiet"]
+  if NONINTERACTIVE_FLAG is empty then
+    append "--progress" to list core_fetch
+  end if
+  append "origin" to list core_fetch
+  append "refs/heads/main:refs/remotes/origin/main" to list core_fetch
+  run task RetryCommandList with 5, core_fetch
+
+  run system command (q_git plus " remote set-head origin --auto >/dev/null")
+  run task ExecuteCommandList with [USABLE_GIT, "reset", "--hard", "origin/main"]
+  change directory to HOMEBREW_REPOSITORY
+end if
+
+set boolean PATH_WARN to false
+if ADD_PATHS_D is equal to true then
+  run task ExecuteSudoCommandList with ["/bin/mkdir", "-p", "/etc/paths.d"]
+  run system command "/usr/bin/mktemp" capturing output into paths_file
+  if last exit code is not equal to 0 or paths_file is empty then
+    run task AbortWithMessage with "Failed to create a temporary file for /etc/paths.d/homebrew."
+  end if
+  set text q_paths_file to result of task ShellQuote with paths_file
+  set text q_bin_dir to result of task ShellQuote with (HOMEBREW_PREFIX plus "/bin")
+  run system command ("printf \"%s\\n\" " plus q_bin_dir plus " > " plus q_paths_file)
+  if last exit code is not equal to 0 then
+    run system command ("/bin/rm -f " plus q_paths_file) quietly
+    run task AbortWithMessage with ("Failed to write to " plus paths_file plus ".")
+  end if
+  run task ExecuteSudoCommandList with ["/usr/bin/install", "-o", "root", "-g", "wheel", "-m", "0644", paths_file, "/etc/paths.d/homebrew"]
+  run system command ("/bin/rm -f " plus q_paths_file) quietly
+else
+  set text current_path_env to environment variable "PATH"
+  if not ((":" plus current_path_env plus ":") contains (":" plus HOMEBREW_PREFIX plus "/bin:")) then
+    set boolean PATH_WARN to true
+  end if
+end if
+
+run task ExecuteCommandList with [(HOMEBREW_PREFIX plus "/bin/brew"), "update", "--force", "--quiet"]
+
+if PATH_WARN is equal to true then
+  run task WarnText with (HOMEBREW_PREFIX plus "/bin is not in your PATH.\n  Instructions on how to configure your shell for Homebrew\n  can be found in the 'Next steps' section below.")
+end if
+
+note: ============================================================================
+note: Finalize Installation & Analytics / Post-Install Instructions
+note: ============================================================================
+
+run task OhaiText with "Installation successful!"
+print ""
+run task RingBell
+
+run task OhaiText with "Homebrew has enabled anonymous aggregate formulae and cask analytics."
+print tty_bold plus "Read the analytics documentation (and how to opt-out) here:"
+print "  " plus tty_underline plus "https://docs.brew.sh/Analytics" plus tty_reset
+print "No analytics data has been sent yet (nor will any be during this " plus tty_bold plus "install" plus tty_reset plus " run)."
+print ""
+
+run task OhaiText with "Homebrew is run entirely by unpaid volunteers. Please consider donating:"
+print "  " plus tty_underline plus "https://github.com/Homebrew/brew#donations" plus tty_reset
+print ""
+
+change directory to HOMEBREW_REPOSITORY
+run task ExecuteCommandList with [USABLE_GIT, "config", "--replace-all", "homebrew.analyticsmessage", "true"]
+run task ExecuteCommandList with [USABLE_GIT, "config", "--replace-all", "homebrew.caskanalyticsmessage", "true"]
+
+run task OhaiText with "Next steps:"
+
+set text user_shell to environment variable "SHELL"
+set text shellenv_suffix to ""
+set text shell_rcfile to ""
+set text zdotdir to environment variable "ZDOTDIR"
+set text env_rc to environment variable "ENV"
+
+if user_shell contains "/bash" then
+  set text shellenv_suffix to " bash"
+  if HOMEBREW_ON_LINUX is equal to true then
+    set text shell_rcfile to HOME_DIR plus "/.bashrc"
+  else
+    set text shell_rcfile to HOME_DIR plus "/.bash_profile"
+  end if
+else
+  if user_shell contains "/zsh" then
+    set text shellenv_suffix to " zsh"
+    if zdotdir is empty then
+      set text zdotdir to HOME_DIR
+    end if
+    if HOMEBREW_ON_LINUX is equal to true then
+      set text shell_rcfile to zdotdir plus "/.zshrc"
+    else
+      set text shell_rcfile to zdotdir plus "/.zprofile"
+    end if
+  else
+    if user_shell contains "/fish" then
+      set text shellenv_suffix to " fish"
+      set text shell_rcfile to HOME_DIR plus "/.config/fish/config.fish"
+    else
+      set text shellenv_suffix to ""
+      if env_rc is not empty then
+        set text shell_rcfile to env_rc
+      else
+        set text shell_rcfile to HOME_DIR plus "/.profile"
+      end if
+    end if
+  end if
+end if
+
+set text q_rcfile to result of task ShellQuote with shell_rcfile
+run system command ("grep -qs \"eval \\\"\\$(" plus HOMEBREW_PREFIX plus "/bin/brew shellenv[^\\\"]*)\\\"\" " plus q_rcfile) quietly
+if last exit code is equal to 0 then
+  if result of task CommandExistsInPath with "brew" is equal to false then
+    print "- Run this command in your terminal to add Homebrew to your " plus tty_bold plus "PATH" plus tty_reset plus ":"
+    print "    eval \"$(" plus HOMEBREW_PREFIX plus "/bin/brew shellenv" plus shellenv_suffix plus ")\""
+  end if
+else
+  print "- Run these commands in your terminal to add Homebrew to your " plus tty_bold plus "PATH" plus tty_reset plus ":"
+  print "    echo >> " plus shell_rcfile
+  print "    echo 'eval \"$(" plus HOMEBREW_PREFIX plus "/bin/brew shellenv" plus shellenv_suffix plus ")\"' >> " plus shell_rcfile
+  print "    eval \"$(" plus HOMEBREW_PREFIX plus "/bin/brew shellenv" plus shellenv_suffix plus ")\""
+end if
+
+if non_default_repos is not empty then
+  set text plural_suffix to ""
+  if length of additional_shellenv_commands is greater than 1 then
+    set text plural_suffix to "s"
+  end if
+  print "- Run these commands in your terminal to add the non-default Git remote" plus plural_suffix plus " for " plus non_default_repos plus ":"
+  print "    echo '# Set non-default Git remote" plus plural_suffix plus " for " plus non_default_repos plus ".' >> " plus shell_rcfile
+  for each env_cmd in additional_shellenv_commands do
+    print "    echo '" plus env_cmd plus "' >> " plus shell_rcfile
+  end for
+  for each env_cmd in additional_shellenv_commands do
+    print "    " plus env_cmd
+  end for
+end if
+
+if HOMEBREW_ON_LINUX is equal to true then
+  print "- Install Homebrew's dependencies if you have sudo access:"
+  if result of task CommandExistsInPath with "apt-get" is equal to true then
+    print "    sudo apt-get install build-essential"
+  else
+    if result of task CommandExistsInPath with "dnf" is equal to true then
+      run system command "test -r /etc/os-release && (. /etc/os-release && [ \"${ID:-}\" != \"amzn\" ] && { echo \"${ID:-}\" | grep -qE 'fedora|rhel' || echo \"${ID_LIKE:-}\" | grep -qE 'fedora|rhel'; })" quietly
+      if last exit code is equal to 0 then
+        print "    sudo dnf group install development-tools"
+      else
+        print "    sudo dnf group install 'Development Tools'"
+      end if
+    else
+      if result of task CommandExistsInPath with "yum" is equal to true then
+        print "    sudo yum groupinstall 'Development Tools'"
+      else
+        if result of task CommandExistsInPath with "pacman" is equal to true then
+          print "    sudo pacman -S base-devel"
+        else
+          if result of task CommandExistsInPath with "apk" is equal to true then
+            print "    sudo apk add build-base"
+          end if
+        end if
+      end if
+    end if
+  end if
+  print "  For more information, see:"
+  print "    " plus tty_underline plus "https://docs.brew.sh/Homebrew-on-Linux" plus tty_reset
+end if
+
+print "- Run " plus tty_bold plus "brew help" plus tty_reset plus " to get started"
+print "- Further documentation:"
+print "    " plus tty_underline plus "https://docs.brew.sh" plus tty_reset
+print ""
+
+run task CleanupOnExit
