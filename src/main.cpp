@@ -1,5 +1,6 @@
 #include "interpreter.hpp"
 #include "ide_server.hpp"
+#include "auth_store.hpp"
 #include "oxygen.h"
 
 #if !defined(_WIN32) && defined(__has_include)
@@ -77,8 +78,12 @@ static void print_usage() {
         << "oxygen --save-command <command_file> <command_name>: Save a command into Oxygen\n"
         << "oxygen --update: Update Oxygen to the latest release\n"
         << "oxygen --save-module <binary_file> <module_name>: Save a module into Oxygen\n"
-        << "oxygen --login: Log in to your Oxygen account (required before publishing commands or modules)\n"
+        << "oxygen --login: Log in or create an Oxygen account (username & password, or Google/GitHub/Apple)\n"
+        << "oxygen --register <username> <password>: Create a new Oxygen account with username and password\n"
         << "oxygen --logout: Log out of your Oxygen account\n"
+        << "oxygen --edit-account: Edit your Oxygen account, username, and password\n"
+        << "oxygen --connect-to <Google, GitHub, or Apple>: Connect your Oxygen account with Google, GitHub, or Apple\n"
+        << "oxygen --account: View active Oxygen account and connected providers\n"
         << "oxygen --help: Display the list of supported commands\n"
         << "oxygen --compile <script_path> -o <output_binary>: Compile an .o2 script to a native binary\n"
         << "oxygen --run <script_path>: Run an .o2 script file\n"
@@ -161,11 +166,215 @@ int main(int argc, char **argv) {
         return oxygen::start_ide_server(root, home);
     }
 
+    if (opt == "--register") {
+        std::string username;
+        std::string password;
+        if (argc >= 3) username = argv[2];
+        if (argc >= 4) password = argv[3];
+        if (username.empty()) {
+            std::cout << "Username: " << std::flush;
+            std::getline(std::cin, username);
+        }
+        if (password.empty()) {
+            password = oxygen::auth::prompt_secret("Password (min 6 chars): ");
+        }
+        std::string err;
+        if (!oxygen::auth::create_account(home, username, password, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+        oxygen::auth::write_session(home, username);
+        std::cout << "Created Oxygen account and logged in as '" << username << "'." << std::endl;
+        return 0;
+    }
+
     if (opt == "--login") {
-        std::string username = (argc >= 3) ? argv[2] : "Fructose";
-        std::ofstream out(home + "/session.txt");
-        out << username << "\n";
-        std::cout << "Logged in to Oxygen account as '" << username << "'." << std::endl;
+        std::string provider_arg;
+        std::string handle_arg;
+        std::string username_arg;
+        std::string password_arg;
+        bool create_if_missing = false;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--provider" && i + 1 < argc) {
+                provider_arg = argv[++i];
+            } else if (a == "--handle" && i + 1 < argc) {
+                handle_arg = argv[++i];
+            } else if (a == "--username" && i + 1 < argc) {
+                username_arg = argv[++i];
+            } else if (a == "--password" && i + 1 < argc) {
+                password_arg = argv[++i];
+            } else if (a == "--create" || a == "--register") {
+                create_if_missing = true;
+            } else if (i == 2 && !oxygen::auth::normalize_provider(a).empty()) {
+                provider_arg = a;
+            } else if (username_arg.empty() && provider_arg.empty()) {
+                username_arg = a;
+            } else if (password_arg.empty() && provider_arg.empty()) {
+                password_arg = a;
+            } else if (handle_arg.empty() && !provider_arg.empty()) {
+                handle_arg = a;
+            }
+        }
+
+        if (!provider_arg.empty()) {
+            oxygen::auth::AccountRecord rec;
+            std::string err;
+            if (!oxygen::auth::login_or_create_social(home, provider_arg, handle_arg, username_arg, rec, err)) {
+                std::cerr << "Error: " << err << std::endl;
+                return 1;
+            }
+            oxygen::auth::write_session(home, rec.username);
+            std::cout << "Logged in with " << oxygen::auth::normalize_provider(provider_arg)
+                      << " as Oxygen account '" << rec.username << "'." << std::endl;
+            return 0;
+        }
+
+        if (username_arg.empty()) {
+            std::cout << "Username: " << std::flush;
+            std::getline(std::cin, username_arg);
+        }
+        username_arg = oxygen::auth::trim_copy(username_arg);
+        if (username_arg.empty()) {
+            std::cerr << "Error: Username and password are required." << std::endl;
+            return 1;
+        }
+        if (password_arg.empty()) {
+            if (argc >= 3) {
+                std::cerr << "Error: Both username and password are required to create or log in to an Oxygen account." << std::endl;
+                return 1;
+            }
+            password_arg = oxygen::auth::prompt_secret("Password: ");
+        }
+        if (password_arg.empty()) {
+            std::cerr << "Error: Password cannot be empty." << std::endl;
+            return 1;
+        }
+
+        oxygen::auth::AccountRecord rec;
+        std::string err;
+        if (!oxygen::auth::account_exists(home, username_arg)) {
+            if (create_if_missing) {
+                if (!oxygen::auth::create_account(home, username_arg, password_arg, err)) {
+                    std::cerr << "Error: " << err << std::endl;
+                    return 1;
+                }
+                oxygen::auth::write_session(home, username_arg);
+                std::cout << "Created Oxygen account and logged in as '" << username_arg << "'." << std::endl;
+                return 0;
+            }
+            if (argc == 2) {
+                std::cout << "Account '" << username_arg << "' not found. Create new account? (y/n): " << std::flush;
+                std::string confirm;
+                std::getline(std::cin, confirm);
+                if (!confirm.empty() && (confirm[0] == 'y' || confirm[0] == 'Y')) {
+                    if (!oxygen::auth::create_account(home, username_arg, password_arg, err)) {
+                        std::cerr << "Error: " << err << std::endl;
+                        return 1;
+                    }
+                    oxygen::auth::write_session(home, username_arg);
+                    std::cout << "Created Oxygen account and logged in as '" << username_arg << "'." << std::endl;
+                    return 0;
+                }
+            }
+            std::cerr << "Error: Account '" << username_arg << "' does not exist. Run 'oxygen --register <username> <password>' to create one." << std::endl;
+            return 1;
+        }
+
+        if (!oxygen::auth::verify_login(home, username_arg, password_arg, rec, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+        oxygen::auth::write_session(home, rec.username);
+        std::cout << "Logged in to Oxygen account as '" << rec.username << "'." << std::endl;
+        return 0;
+    }
+
+    if (opt == "--edit-account") {
+        std::string current_user;
+        if (!is_logged_in(home, current_user)) {
+            std::cerr << "Error: Please log in with 'oxygen --login' before editing your account." << std::endl;
+            return 1;
+        }
+        std::string current_pw;
+        std::string new_username;
+        std::string new_password;
+        bool has_flags = false;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--current-password" && i + 1 < argc) {
+                current_pw = argv[++i];
+                has_flags = true;
+            } else if (a == "--username" && i + 1 < argc) {
+                new_username = argv[++i];
+                has_flags = true;
+            } else if (a == "--password" && i + 1 < argc) {
+                new_password = argv[++i];
+                has_flags = true;
+            }
+        }
+        oxygen::auth::AccountRecord rec;
+        if (!oxygen::auth::read_record(home, current_user, rec)) {
+            std::cerr << "Error: Account record for '" << current_user << "' was not found." << std::endl;
+            return 1;
+        }
+        if (!has_flags) {
+            if (!rec.hash_hex.empty()) {
+                current_pw = oxygen::auth::prompt_secret("Current password: ");
+            }
+            std::cout << "New username (leave blank to keep '" << rec.username << "'): " << std::flush;
+            std::getline(std::cin, new_username);
+            new_password = oxygen::auth::prompt_secret("New password (leave blank to keep current): ");
+        }
+        std::string final_user;
+        std::string err;
+        if (!oxygen::auth::edit_account(home, current_user, current_pw, new_username, new_password, final_user, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+        std::cout << "Updated Oxygen account '" << final_user << "'." << std::endl;
+        return 0;
+    }
+
+    if (opt == "--connect-to") {
+        std::string current_user;
+        if (!is_logged_in(home, current_user)) {
+            std::cerr << "Error: Please log in with 'oxygen --login' before connecting a provider." << std::endl;
+            return 1;
+        }
+        if (argc < 3) {
+            std::cerr << "Usage: oxygen --connect-to <Google, GitHub, or Apple>" << std::endl;
+            return 1;
+        }
+        std::string provider = argv[2];
+        std::string handle = (argc >= 4) ? argv[3] : "";
+        std::string norm_provider;
+        std::string err;
+        if (!oxygen::auth::connect_provider(home, current_user, provider, handle, norm_provider, err)) {
+            std::cerr << "Error: " << err << std::endl;
+            return 1;
+        }
+        std::cout << "Connected Oxygen account '" << current_user << "' to " << norm_provider << "." << std::endl;
+        return 0;
+    }
+
+    if (opt == "--account") {
+        std::string current_user;
+        if (!is_logged_in(home, current_user)) {
+            std::cout << "Not signed in. Use 'oxygen --login' or 'oxygen --register <username> <password>'." << std::endl;
+            return 0;
+        }
+        oxygen::auth::AccountRecord rec;
+        if (!oxygen::auth::read_record(home, current_user, rec)) {
+            std::cout << "Signed in as: " << current_user << std::endl;
+            return 0;
+        }
+        std::cout << "Oxygen Account: " << rec.username << "\n"
+                  << "  Password set: " << (rec.hash_hex.empty() ? "No (social login)" : "Yes") << "\n"
+                  << "  Google: " << (rec.google.empty() ? "Not connected" : rec.google) << "\n"
+                  << "  GitHub: " << (rec.github.empty() ? "Not connected" : rec.github) << "\n"
+                  << "  Apple:  " << (rec.apple.empty() ? "Not connected" : rec.apple) << std::endl;
         return 0;
     }
 
