@@ -207,8 +207,13 @@ int main(int argc, char **argv) {
             std::cerr << "Error: could not read script '" << argv[2] << "'" << std::endl;
             return 1;
         }
+        std::vector<std::string> script_args;
+        for (int i = 3; i < argc; ++i) {
+            script_args.emplace_back(argv[i]);
+        }
         oxygen::Interpreter interp;
         interp.set_base_dir(root);
+        interp.set_script_args(script_args);
         interp.load_catalog(root + "/commands/oxygen_commands.o2cat");
         return interp.execute_script(src);
     }
