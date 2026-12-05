@@ -125,8 +125,12 @@ OXYGEN_REGISTER_MODULE("sample", "Fructose", 1, sample_command)
 - `oxygen --save-command <command_file> <command_name>` — Save a command into Oxygen
 - `oxygen --update` — Update Oxygen to the latest release
 - `oxygen --save-module <binary_file> <module_name>` — Save a module into Oxygen
-- `oxygen --login` — Log in to your Oxygen account before publishing
+- `oxygen --login` — Log in or create an Oxygen account (requires username & password, or Google, GitHub, Apple)
+- `oxygen --register <username> <password>` — Create a new Oxygen account with username and password
 - `oxygen --logout` — Log out of your Oxygen account
+- `oxygen --edit-account` — Edit your Oxygen account, username, and password
+- `oxygen --connect-to <Google, GitHub, or Apple>` — Connect your Oxygen account with Google, GitHub, or Apple
+- `oxygen --account` — Display current Oxygen account and connected providers
 - `oxygen --help` — Display supported CLI options
 - `oxygen --compile <script_path> -o <output_binary>` — Compile an `.o2` script into a native executable
 - `oxygen --run <script_path>` — Execute an `.o2` script file
