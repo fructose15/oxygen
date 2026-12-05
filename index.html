@@ -558,7 +558,11 @@ oxygen --ide</pre>
             <tr><td class="mono">oxygen --delete-module &lt;name&gt;</td><td>Delete a locally owned module</td></tr>
             <tr><td class="mono">oxygen --save-command &lt;file&gt; &lt;name&gt;</td><td>Save a command locally into Oxygen</td></tr>
             <tr><td class="mono">oxygen --save-module &lt;binary&gt; &lt;name&gt;</td><td>Save a module locally into Oxygen</td></tr>
-            <tr><td class="mono">oxygen --login / --logout</td><td>Sign in or out of your Oxygen account before publishing</td></tr>
+            <tr><td class="mono">oxygen --register &lt;user&gt; &lt;pass&gt;</td><td>Create an Oxygen account requiring username and password</td></tr>
+            <tr><td class="mono">oxygen --login</td><td>Sign in with username &amp; password, or Google, GitHub, and Apple</td></tr>
+            <tr><td class="mono">oxygen --edit-account</td><td>Edit your Oxygen account, username, and password</td></tr>
+            <tr><td class="mono">oxygen --connect-to &lt;provider&gt;</td><td>Connect your Oxygen account with Google, GitHub, or Apple</td></tr>
+            <tr><td class="mono">oxygen --account / --logout</td><td>Show current account status or log out</td></tr>
             <tr><td class="mono">oxygen --update</td><td>Update Oxygen to the latest release</td></tr>
             <tr><td class="mono">oxygen --readme / --manual / --license / --agents</td><td>Print README, MANUAL, LICENSE, or agents.md</td></tr>
             <tr><td class="mono">oxygen --codeowner</td><td>Print the creator of Oxygen (<code>Fructose</code>)</td></tr>
@@ -589,6 +593,7 @@ oxygen --ide</pre>
 │   ├── interpreter.hpp/cpp   # C++ English-syntax Oxygen interpreter
 │   ├── compiler.cpp          # Native ahead-of-time .o2 binary compiler
 │   ├── ide_server.hpp/cpp    # Built-in cross-platform local IDE server
+│   ├── auth_store.hpp        # PBKDF2-HMAC-SHA256 account &amp; provider store
 │   └── main.cpp              # oxygen CLI entry point
 ├── commands/
 │   └── oxygen_commands.o2cat # 1 MB+ English-syntax Standard Command Catalog
