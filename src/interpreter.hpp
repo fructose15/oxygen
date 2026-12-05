@@ -42,7 +42,7 @@ struct Value {
 
 struct TaskDefinition {
     std::string name;
-    std::string parameter_name;
+    std::vector<std::string> parameter_names;
     std::vector<std::string> body_lines;
 };
 
@@ -60,6 +60,7 @@ public:
     ~Interpreter();
 
     void set_base_dir(const std::string &dir);
+    void set_script_args(const std::vector<std::string> &args);
     void set_output_sink(std::function<void(const std::string &)> sink);
     bool load_catalog(const std::string &catalog_path);
     size_t catalog_size() const;
@@ -70,17 +71,21 @@ public:
 private:
     struct Scope {
         std::unordered_map<std::string, Value> vars;
+        bool has_returned = false;
+        Value return_value;
     };
 
     int execute_block(const std::vector<std::string> &lines, Scope &local_scope);
     int execute_single(const std::string &line, Scope &local_scope);
+    Value invoke_task(const std::string &task_name, const std::vector<Value> &args);
     Value evaluate_expr(const std::string &expr, Scope &local_scope);
     bool evaluate_condition(const std::string &cond, Scope &local_scope);
     Value get_var(const std::string &name, Scope &local_scope);
     void set_var(const std::string &name, const Value &val, Scope &local_scope);
-    void print_safe(const std::string &msg);
+    void print_safe(const std::string &msg, bool newline = true, bool is_error = false);
 
     std::string base_dir_;
+    std::vector<std::string> script_args_;
     std::function<void(const std::string &)> output_sink_;
     std::unordered_map<std::string, Value> globals_;
     std::unordered_map<std::string, TaskDefinition> tasks_;
@@ -91,6 +96,11 @@ private:
     std::vector<std::shared_ptr<std::thread>> all_threads_;
     std::vector<std::string> loaded_modules_;
     std::unordered_map<std::string, CommandCatalogEntry> catalog_;
+
+    bool exit_requested_ = false;
+    int exit_code_ = 0;
+    int last_exit_code_ = 0;
+    Value last_task_result_;
 
     mutable std::mutex state_mutex_;
     mutable std::mutex io_mutex_;
